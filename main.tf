@@ -18,6 +18,17 @@ variable "project_id" {
   type        = string
 }
 
+variable "repository_id" {
+  description = "ID Artifact Repository"
+  type        = string
+}
+
+variable "deploy_repo_url" {
+  description = "URL publicznego repo deploy (compose, nginx, deploy.sh); pusty = startup script pomija klonowanie"
+  type        = string
+  default     = ""
+}
+
 variable "region" {
   description = "Domyslny region dla zasobow regionalnych"
   type        = string
@@ -71,6 +82,7 @@ locals {
     "storage.googleapis.com",        # bucket
     "pubsub.googleapis.com",         # topic + subskrypcja
     "iap.googleapis.com",            # SSH przez IAP
+    "artifactregistry.googleapis.com" # Artifact registry
   ])
 }
 
@@ -147,35 +159,22 @@ resource "google_compute_firewall" "allow_iap_ssh" {
   }
 }
 
-# HTTPS z internetu do ingest
-resource "google_compute_firewall" "allow_https_ingest" {
-  name          = "allow-https-ingest"
+# HTTP/HTTPS z internetu do ingest i api (nginx).
+# 80: certbot (Let's Encrypt HTTP-01) + przekierowanie na HTTPS; 443: wlasciwy ruch
+resource "google_compute_firewall" "allow_web" {
+  name          = "allow-web"
   network       = google_compute_network.vpc.id
   direction     = "INGRESS"
   source_ranges = ["0.0.0.0/0"]
-  target_tags   = ["ingest"]
+  target_tags   = ["ingest", "api"]
 
   allow {
     protocol = "tcp"
-    ports    = ["443"]
+    ports    = ["80", "443"]
   }
 }
 
-# HTTPS z internetu do api
-resource "google_compute_firewall" "allow_https_api" {
-  name          = "allow-https-api"
-  network       = google_compute_network.vpc.id
-  direction     = "INGRESS"
-  source_ranges = ["0.0.0.0/0"]
-  target_tags   = ["api"]
-
-  allow {
-    protocol = "tcp"
-    ports    = ["443"]
-  }
-}
-
-# Do loadera wchodzi wylacznie ruch z api (wewnatrz VPC)
+# Do loadera wchodzi wylacznie ruch z api (wewnatrz VPC, HTTP do uvicorna)
 resource "google_compute_firewall" "allow_api_to_loader" {
   name        = "allow-api-to-loader"
   network     = google_compute_network.vpc.id
@@ -185,8 +184,22 @@ resource "google_compute_firewall" "allow_api_to_loader" {
 
   allow {
     protocol = "tcp"
-    ports    = ["443"]
+    ports    = ["8080"]
   }
+}
+
+# ---------------------------------------------------------------------------
+# Statyczne publiczne IP (tylko VM-ki z public_ip = true)
+# Nie zmienia sie przy odtworzeniu VM-ki - wazne dla DNS (nip.io) i certyfikatu.
+# ---------------------------------------------------------------------------
+
+resource "google_compute_address" "public" {
+  for_each = { for k, v in local.vms : k => v if v.public_ip }
+
+  name   = "ip-${each.key}"
+  region = var.region
+
+  depends_on = [google_project_service.apis]
 }
 
 # ---------------------------------------------------------------------------
@@ -320,6 +333,21 @@ resource "google_compute_instance" "vm" {
   # zmiana service accounta wymaga zatrzymania VM - pozwalamy Terraformowi to zrobic
   allow_stopping_for_update = true
 
+  metadata = {
+    # SSH przez konta IAM (OS Login) zamiast kluczy SSH w metadanych
+    enable-oslogin = "TRUE"
+
+    # startup script w metadanych aktualizuje sie w miejscu (metadata_startup_script wymusza odtworzenie VM)
+    startup-script = templatefile("${path.module}/vm-startup.sh", {
+      vm_name         = each.key
+      registry_host   = "${google_artifact_registry_repository.apps.location}-docker.pkg.dev"
+      deploy_repo_url = var.deploy_repo_url
+      project_id      = var.project_id
+      bucket_name     = google_storage_bucket.landing.name
+      subscription    = google_pubsub_subscription.loader.name
+    })
+  }
+
   service_account {
     email  = google_service_account.vm[each.key].email
     scopes = ["cloud-platform"] # scopes to stary mechanizm - faktyczne uprawnienia daje IAM
@@ -339,9 +367,34 @@ resource "google_compute_instance" "vm" {
     # publiczne IP tylko dla VM-ek z public_ip = true
     dynamic "access_config" {
       for_each = each.value.public_ip ? [1] : []
-      content {}
+      content {
+        nat_ip = google_compute_address.public[each.key].address
+      }
     }
   }
+}
+
+# ---------------------------------------------------------------------------
+# Artifact Registry
+# ---------------------------------------------------------------------------
+
+resource "google_artifact_registry_repository" "apps" {
+  location      = var.region
+  repository_id = var.repository_id
+  description   = "Obrazy aplikacji: ingest, loader, api, frontend"
+  format        = "DOCKER"
+
+  depends_on = [google_project_service.apis]
+}
+
+# VM-ki: pobieranie obrazow z repozytorium (docker pull)
+resource "google_artifact_registry_repository_iam_member" "vm_reader" {
+  for_each = local.vms
+
+  location   = google_artifact_registry_repository.apps.location
+  repository = google_artifact_registry_repository.apps.name
+  role       = "roles/artifactregistry.reader"
+  member     = google_service_account.vm[each.key].member
 }
 
 # ---------------------------------------------------------------------------
@@ -375,5 +428,18 @@ output "service_accounts" {
   value = {
     for k, sa in google_service_account.vm :
     k => sa.email
+  }
+}
+
+# Prefiks obrazow, np. <registry_url>/api:<git-sha>
+output "registry_url" {
+  value = "${google_artifact_registry_repository.apps.location}-docker.pkg.dev/${var.project_id}/${google_artifact_registry_repository.apps.repository_id}"
+}
+
+# Adresy nip.io do konfiguracji nginx / certbota
+output "nip_io_hosts" {
+  value = {
+    for k, ip in google_compute_address.public :
+    k => "${replace(ip.address, ".", "-")}.nip.io"
   }
 }

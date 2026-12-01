@@ -76,14 +76,28 @@ locals {
 
   # API, ktore musza byc wlaczone w projekcie
   apis = toset([
-    "compute.googleapis.com",        # VM-ki, siec, firewall
-    "iam.googleapis.com",            # service accounty
-    "iamcredentials.googleapis.com", # podpisywanie signed URL przez IAM (signBlob)
-    "storage.googleapis.com",        # bucket
-    "pubsub.googleapis.com",         # topic + subskrypcja
-    "iap.googleapis.com",            # SSH przez IAP
-    "artifactregistry.googleapis.com" # Artifact registry
+    "compute.googleapis.com",          # VM-ki, siec, firewall
+    "iam.googleapis.com",              # service accounty
+    "iamcredentials.googleapis.com",   # podpisywanie signed URL przez IAM (signBlob)
+    "storage.googleapis.com",          # bucket
+    "pubsub.googleapis.com",           # topic + subskrypcja
+    "iap.googleapis.com",              # SSH przez IAP
+    "artifactregistry.googleapis.com", # Artifact registry
+    "sts.googleapis.com"               # Workload Identity Federation (GitHub Actions -> GCP)
   ])
+
+  # Organizacja GitHub, z ktorej pipeline'y moga wdrazac (Workload Identity Federation)
+  github_owner = "inzynierka-cdv"
+}
+
+# Wartosci liczone z zasobow, uzywane w startup scripcie i outputach
+locals {
+  registry_url = "${google_artifact_registry_repository.apps.location}-docker.pkg.dev/${var.project_id}/${google_artifact_registry_repository.apps.repository_id}"
+
+  nip_io_hosts = {
+    for k, ip in google_compute_address.public :
+    k => "${replace(ip.address, ".", "-")}.nip.io"
+  }
 }
 
 # ---------------------------------------------------------------------------
@@ -171,20 +185,6 @@ resource "google_compute_firewall" "allow_web" {
   allow {
     protocol = "tcp"
     ports    = ["80", "443"]
-  }
-}
-
-# Do loadera wchodzi wylacznie ruch z api (wewnatrz VPC, HTTP do uvicorna)
-resource "google_compute_firewall" "allow_api_to_loader" {
-  name        = "allow-api-to-loader"
-  network     = google_compute_network.vpc.id
-  direction   = "INGRESS"
-  source_tags = ["api"]
-  target_tags = ["loader"]
-
-  allow {
-    protocol = "tcp"
-    ports    = ["8080"]
   }
 }
 
@@ -291,6 +291,13 @@ resource "google_storage_bucket_iam_member" "loader_viewer" {
   member = google_service_account.vm["loader"].member
 }
 
+# loader: zapis kopii zlych plikow do quarantine/ (+ raport .error.json)
+resource "google_storage_bucket_iam_member" "loader_creator" {
+  bucket = google_storage_bucket.landing.name
+  role   = "roles/storage.objectCreator"
+  member = google_service_account.vm["loader"].member
+}
+
 # loader: odbieranie wiadomosci z subskrypcji
 resource "google_pubsub_subscription_iam_member" "loader_subscriber" {
   subscription = google_pubsub_subscription.loader.name
@@ -341,6 +348,8 @@ resource "google_compute_instance" "vm" {
     startup-script = templatefile("${path.module}/vm-startup.sh", {
       vm_name         = each.key
       registry_host   = "${google_artifact_registry_repository.apps.location}-docker.pkg.dev"
+      registry_url    = local.registry_url
+      public_host     = lookup(local.nip_io_hosts, each.key, "") # pusty dla VM-ek bez publicznego IP
       deploy_repo_url = var.deploy_repo_url
       project_id      = var.project_id
       bucket_name     = google_storage_bucket.landing.name
@@ -398,6 +407,81 @@ resource "google_artifact_registry_repository_iam_member" "vm_reader" {
 }
 
 # ---------------------------------------------------------------------------
+# CI/CD: GitHub Actions -> GCP bez kluczy (Workload Identity Federation)
+# Pipeline dostaje od GitHuba token OIDC, wymienia go na krotkotrwaly token sa-github.
+# ---------------------------------------------------------------------------
+
+resource "google_iam_workload_identity_pool" "github" {
+  workload_identity_pool_id = "github"
+  display_name              = "GitHub Actions"
+
+  depends_on = [google_project_service.apis]
+}
+
+resource "google_iam_workload_identity_pool_provider" "github" {
+  workload_identity_pool_id          = google_iam_workload_identity_pool.github.workload_identity_pool_id
+  workload_identity_pool_provider_id = "github-oidc"
+  display_name                       = "GitHub OIDC"
+
+  attribute_mapping = {
+    "google.subject"             = "assertion.sub"
+    "attribute.repository"       = "assertion.repository"
+    "attribute.repository_owner" = "assertion.repository_owner"
+  }
+
+  # tokeny tylko z repozytoriow naszej organizacji
+  attribute_condition = "assertion.repository_owner == \"${local.github_owner}\""
+
+  oidc {
+    issuer_uri = "https://token.actions.githubusercontent.com"
+  }
+}
+
+resource "google_service_account" "ci" {
+  account_id   = "sa-github"
+  display_name = "Service account dla GitHub Actions (build + deploy)"
+
+  depends_on = [google_project_service.apis]
+}
+
+# repozytoria organizacji moga dzialac jako sa-github
+resource "google_service_account_iam_member" "ci_wif" {
+  service_account_id = google_service_account.ci.name
+  role               = "roles/iam.workloadIdentityUser"
+  member             = "principalSet://iam.googleapis.com/${google_iam_workload_identity_pool.github.name}/attribute.repository_owner/${local.github_owner}"
+}
+
+# push obrazow
+resource "google_artifact_registry_repository_iam_member" "ci_writer" {
+  location   = google_artifact_registry_repository.apps.location
+  repository = google_artifact_registry_repository.apps.name
+  role       = "roles/artifactregistry.writer"
+  member     = google_service_account.ci.member
+}
+
+# SSH przez IAP z sudo (deploy.sh pisze do /etc/app i steruje dockerem)
+resource "google_project_iam_member" "ci" {
+  for_each = toset([
+    "roles/iap.tunnelResourceAccessor", # tunel IAP do portu 22
+    "roles/compute.osAdminLogin",       # OS Login z sudo
+    "roles/compute.viewer",             # gcloud compute ssh odczytuje dane VM-ki
+  ])
+
+  project = var.project_id
+  role    = each.value
+  member  = google_service_account.ci.member
+}
+
+# OS Login na VM-ce z przypisanym SA wymaga prawa "uzycia" tego SA
+resource "google_service_account_iam_member" "ci_vm_user" {
+  for_each = google_service_account.vm
+
+  service_account_id = each.value.name
+  role               = "roles/iam.serviceAccountUser"
+  member             = google_service_account.ci.member
+}
+
+# ---------------------------------------------------------------------------
 # Outputy
 # ---------------------------------------------------------------------------
 
@@ -433,13 +517,19 @@ output "service_accounts" {
 
 # Prefiks obrazow, np. <registry_url>/api:<git-sha>
 output "registry_url" {
-  value = "${google_artifact_registry_repository.apps.location}-docker.pkg.dev/${var.project_id}/${google_artifact_registry_repository.apps.repository_id}"
+  value = local.registry_url
 }
 
 # Adresy nip.io do konfiguracji nginx / certbota
 output "nip_io_hosts" {
-  value = {
-    for k, ip in google_compute_address.public :
-    k => "${replace(ip.address, ".", "-")}.nip.io"
-  }
+  value = local.nip_io_hosts
+}
+
+# Do zmiennych organizacji GitHub: GCP_WIF_PROVIDER i GCP_CI_SA
+output "wif_provider" {
+  value = google_iam_workload_identity_pool_provider.github.name
+}
+
+output "ci_service_account" {
+  value = google_service_account.ci.email
 }

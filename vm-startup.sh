@@ -41,10 +41,26 @@ gcloud auth configure-docker "$REGISTRY_HOST" --quiet
 # Nadpisywana przy kazdym starcie - zrodlem prawdy sa wartosci z Terraforma.
 mkdir -p "$CONFIG_DIR"
 cat > "$CONFIG_DIR/config.env" <<EOF
+VM_NAME=${vm_name}
 PROJECT_ID=${project_id}
 BUCKET_NAME=${bucket_name}
 SUBSCRIPTION=${subscription}
+REGISTRY=${registry_url}
+PUBLIC_HOST=${public_host}
 EOF
+
+# --- 3a. Sekrety (generowane raz, przy pierwszym starcie) --------------------
+# Nie nadpisujemy - zmiana hasla po starcie Postgresa odcielaby aplikacje od bazy.
+# Uwaga: znikaja razem z dyskiem przy odtworzeniu VM-ki (MVP; docelowo Secret Manager).
+if [ ! -f "$CONFIG_DIR/secrets.env" ]; then
+  log "Generuje $CONFIG_DIR/secrets.env"
+  umask 077
+  cat > "$CONFIG_DIR/secrets.env" <<EOF
+POSTGRES_PASSWORD=$(openssl rand -hex 32)
+INGEST_API_TOKEN=$(openssl rand -hex 32)
+EOF
+  umask 022
+fi
 
 # --- 4. Tagi obrazow (wlasciciel: CI przez deploy.sh) -------------------------
 # Tylko tworzymy pusty plik, jesli go nie ma - NIGDY nie nadpisujemy tagow z CI.
@@ -63,11 +79,11 @@ else
 fi
 
 # --- 6. Start kontenerow ------------------------------------------------------
-# Tylko gdy sa juz tagi od CI; przy pierwszym starcie kontenery uruchomi pierwszy deploy.
-COMPOSE_FILE="$DEPLOY_DIR/$VM_NAME/compose.yml"
-if [ -f "$COMPOSE_FILE" ] && [ -s "$CONFIG_DIR/tags.env" ]; then
-  log "Uruchamiam kontenery z $COMPOSE_FILE"
-  docker compose -f "$COMPOSE_FILE" --env-file "$CONFIG_DIR/tags.env" up -d
+# deploy.sh bez argumentow przywraca serwisy z tagami z tags.env (logika startu w jednym miejscu).
+# Przy pierwszym starcie tagow nie ma - kontenery uruchomi pierwszy deploy z CI.
+if [ -f "$DEPLOY_DIR/$VM_NAME/compose.yaml" ]; then
+  log "Przywracam kontenery przez deploy.sh"
+  "$DEPLOY_DIR/deploy.sh" || log "deploy.sh zakonczyl sie bledem"
 else
-  log "Brak $COMPOSE_FILE lub tagow - kontenery wystartuje pierwszy deploy z CI"
+  log "Brak $DEPLOY_DIR/$VM_NAME/compose.yaml - na tej VM-ce nic nie wdrazamy"
 fi

@@ -61,7 +61,7 @@ locals {
     loader = {
       machine_type = "e2-small"
       disk_size    = 20
-      public_ip    = false # tylko prywatne IP, wyjscie przez Cloud NAT / PGA
+      public_ip    = true # MVP: otwarty jak reszta; docelowo tylko prywatne IP (wyjscie przez Cloud NAT / PGA)
     }
     api = {
       machine_type = "e2-small"
@@ -157,34 +157,20 @@ resource "google_compute_router_nat" "nat" {
 
 # ---------------------------------------------------------------------------
 # Firewall (ingress domyslnie zablokowany - ponizej tylko wyjatki)
+# MVP: jedna szeroka regula dla wszystkich VM-ek; zawezamy w kolejnych iteracjach (zob. TODO.md)
 # ---------------------------------------------------------------------------
 
-# SSH tylko przez IAP, do wszystkich VM-ek
-resource "google_compute_firewall" "allow_iap_ssh" {
-  name          = "allow-iap-ssh"
-  network       = google_compute_network.vpc.id
-  direction     = "INGRESS"
-  source_ranges = [local.iap_tcp_forwarding_range]
-  target_tags   = ["ingest", "loader", "api"]
-
-  allow {
-    protocol = "tcp"
-    ports    = ["22"]
-  }
-}
-
-# HTTP/HTTPS z internetu do ingest i api (nginx).
-# 80: certbot (Let's Encrypt HTTP-01) + przekierowanie na HTTPS; 443: wlasciwy ruch
-resource "google_compute_firewall" "allow_web" {
-  name          = "allow-web"
+# 22: SSH (OS Login; IAP tez dziala, bo jego zakres miesci sie w 0.0.0.0/0)
+# 80/443: nginx + certbot na ingest/api; 8080: loader (compose mapuje 8080 -> 8000 w kontenerze)
+resource "google_compute_firewall" "allow_mvp" {
+  name          = "allow-mvp"
   network       = google_compute_network.vpc.id
   direction     = "INGRESS"
   source_ranges = ["0.0.0.0/0"]
-  target_tags   = ["ingest", "api"]
 
   allow {
     protocol = "tcp"
-    ports    = ["80", "443"]
+    ports    = ["22", "80", "443", "8080"]
   }
 }
 

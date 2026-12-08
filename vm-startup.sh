@@ -49,18 +49,19 @@ REGISTRY=${registry_url}
 PUBLIC_HOST=${public_host}
 EOF
 
-# --- 3a. Sekrety (generowane raz, przy pierwszym starcie) --------------------
-# Nie nadpisujemy - zmiana hasla po starcie Postgresa odcielaby aplikacje od bazy.
+# --- 3a. Sekrety (kazdy generowany raz) ---------------------------------------
+# Istniejacych nie nadpisujemy - zmiana hasla po starcie Postgresa odcielaby aplikacje od bazy.
+# Brakujace (np. nowy klucz dopisany tutaj) sa dopisywane przy kolejnym starcie.
 # Uwaga: znikaja razem z dyskiem przy odtworzeniu VM-ki (MVP; docelowo Secret Manager).
-if [ ! -f "$CONFIG_DIR/secrets.env" ]; then
-  log "Generuje $CONFIG_DIR/secrets.env"
-  umask 077
-  cat > "$CONFIG_DIR/secrets.env" <<EOF
-POSTGRES_PASSWORD=$(openssl rand -hex 32)
-INGEST_API_TOKEN=$(openssl rand -hex 32)
-EOF
-  umask 022
-fi
+umask 077
+touch "$CONFIG_DIR/secrets.env"
+for key in POSTGRES_PASSWORD INGEST_API_TOKEN JWT_SECRET; do
+  if ! grep -q "^$key=" "$CONFIG_DIR/secrets.env"; then
+    log "Generuje sekret $key"
+    echo "$key=$(openssl rand -hex 32)" >> "$CONFIG_DIR/secrets.env"
+  fi
+done
+umask 022
 
 # --- 4. Tagi obrazow (wlasciciel: CI przez deploy.sh) -------------------------
 # Tylko tworzymy pusty plik, jesli go nie ma - NIGDY nie nadpisujemy tagow z CI.

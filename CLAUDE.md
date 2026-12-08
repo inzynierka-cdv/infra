@@ -25,7 +25,7 @@ Data flow: files land in the GCS `<project_id>-landing` bucket under `landing/<s
 **This repo is the source of truth for resource names** (topic, subscription, bucket, `config.env` keys). App repos (`loader-api`, `ingest-module`) adapt to it, never the other way round.
 
 - **VMs are driven by `local.vms`** (`ingest`, `loader`, `api`). Each map key becomes the VM name (`vm-<key>`), its network tag, its service account (`sa-<key>`), and, if `public_ip = true`, a static IP. Adding a VM means adding an entry there, then wiring up firewall `target_tags` and IAM by hand.
-- **Network:** one custom VPC/subnet with Private Google Access, plus Cloud NAT for egress (`loader` has no public IP). Ingress is closed by default. The exceptions are SSH from the IAP range only and 80/443 from anywhere to `ingest` and `api` (nginx + certbot).
+- **Network:** one custom VPC/subnet with Private Google Access, plus Cloud NAT for egress. MVP simplification: every VM (including `loader`) has a public IP, and a single rule `allow-mvp` opens tcp 22/80/443/8080 from anywhere to all VMs. Rules are tightened incrementally later (see `TODO.md`); don't add narrow rules unless asked.
 - **IAM:** a separate service account per VM, with least-privilege `_member` bindings on resources (never `_binding`; project-level only where no resource-level role exists, e.g. `sa-github`'s IAP/OS Login roles). `api` signs URLs through IAM `signBlob` on itself (`serviceAccountTokenCreator`), so there are no key files. The GCS service agent needs `pubsub.publisher` before the bucket notification is created (explicit `depends_on`).
 - **Every resource `depends_on` `google_project_service.apis`** so the APIs are enabled first. Keep doing this for new resources.
 - **SSH:** OS Login + IAP (`gcloud compute ssh vm-<name> --tunnel-through-iap`).
@@ -37,8 +37,8 @@ Data flow: files land in the GCS `<project_id>-landing` bucket under `landing/<s
 
 These files are owned by different systems:
 - `/etc/app/config.env` (`VM_NAME`, `PROJECT_ID`, `BUCKET_NAME`, `SUBSCRIPTION`, `REGISTRY`, `PUBLIC_HOST`) is owned by Terraform and rewritten on every boot.
-- `/etc/app/secrets.env` (`POSTGRES_PASSWORD`, `INGEST_API_TOKEN`) is generated once on first boot and never overwritten. It is lost if the VM disk is recreated (MVP; target: Secret Manager).
+- `/etc/app/secrets.env` (`POSTGRES_PASSWORD`, `INGEST_API_TOKEN`, `JWT_SECRET`): each key is generated once (missing keys are appended on boot) and never overwritten. It is lost if the VM disk is recreated (MVP; target: Secret Manager).
 - `/etc/app/tags.env` (image tags) is owned by CI through `deploy.sh` in the separate deploy repo. The startup script only `touch`es it and must never overwrite it.
-- The deploy repo is cloned to `/opt/deploy`, with one `<vm_name>/compose.yaml` per VM (currently `ingest` and `loader`; `vm-api` is provisioned but has nothing deployed). On boot the startup script runs `deploy.sh` without arguments, which restarts services with the tags already in `tags.env`. CI runs `deploy.sh <service> <git-sha>`; `deploy.sh` never does `git pull` — the deploy repo's own workflow pulls config changes.
+- The deploy repo is cloned to `/opt/deploy`, with one `<vm_name>/compose.yaml` per VM (`ingest`, `loader`, and `api`, which runs nginx + `frontend` + `api` + Postgres, with `/api/` proxied to the backend). On boot the startup script runs `deploy.sh` without arguments, which restarts services with the tags already in `tags.env`. CI runs `deploy.sh <service> <git-sha>`; `deploy.sh` never does `git pull` — the deploy repo's own workflow pulls config changes.
 
 Images are pulled from Artifact Registry (`registry_url` output: `<region>-docker.pkg.dev/<project>/<repo>/<app>:<git-sha>`). The `nip_io_hosts` output gives the `<ip-with-dashes>.nip.io` hostnames used for nginx and the Let's Encrypt certificates.

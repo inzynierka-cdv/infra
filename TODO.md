@@ -1,52 +1,88 @@
-# TODO - infra
+# TODO - droga do "prod ready"
 
-## Zrobione (commit a6a6384, 2026-12-01)
+Stan na 2026-12-08: dziala caly przeplyw (ingest -> bucket -> Pub/Sub -> loader -> Postgres; frontend + api
+za nginxem z HTTPS na vm-api; CI z GitHub Actions przez WIF). Uproszczenia MVP sa swiadome - ponizej lista,
+co trzeba domknac. Priorytety: P0 = bez tego nie nazywamy tego produkcja, P1 = powinno byc, P2 = dobrze miec.
 
-- [x] `config.env` z `VM_NAME`, `REGISTRY`, `PUBLIC_HOST` (kontrakt z `deploy.sh`)
-- [x] `/etc/app/secrets.env` generowany raz przy pierwszym starcie (`POSTGRES_PASSWORD`, `INGEST_API_TOKEN`)
-- [x] startup script uruchamia `/opt/deploy/deploy.sh` (koniec niezgodnosci `compose.yml` / `compose.yaml`)
-- [x] CI: Workload Identity Federation (pool `github`, tylko organizacja `inzynierka-cdv`) + `sa-github`
-      z rolami (Artifact Registry writer, IAP tunnel, OS Login admin, compute viewer, serviceAccountUser)
+## 0. Domkniecie biezacej pracy
 
-## Teraz (przed kolejnym `apply`)
+- [x] Zacommitowac i wypchnac: `infra` (firewall MVP, IP loadera, `JWT_SECRET`, TODO), `deploy` (vm-api,
+      logi przed rollbackiem), `backend-api` (workflow), `frontend-app` (Suspense w `/calls/[id]/apply`)
+- [x] `loader-api`: poprawka migracji 006, usuniety stary 003 (na main)
+- [ ] Na drugiej maszynie nie uruchamiac Terraforma, dopoki nie ma wspolnego state (task 1)
 
-- [ ] Jeden state dla calego zespolu: bucket GCS na state (wersjonowanie) + backend `gcs`
-      i `terraform init -migrate-state` z maszyny, z ktorej byl ostatni `apply`.
-      Lokalny `terraform.tfstate` na tej maszynie jest z 2026-11-16 - NIE robic z niego `plan`/`apply`
-- [ ] Ujednolicic `terraform.tfvars` miedzy maszynami (tu: `repository_id = "apps"` i brak `deploy_repo_url`,
-      a na VM-kach registry `inzynierka-cdv-repo`) - zla wartosc = nowe registry albo VM-ki bez repo deploy.
-      Rozwazyc `terraform.tfvars` w repo (nie ma w nim sekretow) albo `default` w zmiennych
-- [x] Firewall uproszczony do jednej reguly `allow-mvp` (22/80/443/8080 z internetu do wszystkich VM-ek),
-      loader dostal publiczne IP - zawezamy w kolejnych iteracjach (ponizej)
-- [ ] retry policy + dead letter (topic DLQ + subskrypcja + uprawnienia service agenta Pub/Sub)
-      dla subskrypcji `landing-loader` (bez tego nack = natychmiastowe ponowienie w petli)
+## P0 - fundamenty
 
-## Nastepne iteracje (vm-api)
+### 1. Wspolny Terraform state
+- [ ] Bucket GCS na state (wersjonowanie, brak publicznego dostepu), stworzony raz recznie lub osobnym `bootstrap/`
+- [ ] Backend `gcs` w `main.tf`, `terraform init -migrate-state`
+- [ ] `terraform.tfvars` bez sekretow -> do repo (albo `default` w zmiennych), zeby kazdy mial te same wartosci
+- **Gotowe gdy:** `terraform plan` z dowolnej maszyny pokazuje "No changes"
 
-- [ ] `LOADER_DATABASE_URL` dla backendu: lista naborow czyta baze loadera (Postgres na vm-loader) -
-      opublikowac 5432 na loaderze, regula firewalla tylko z tagu `api`, haslo loadera na vm-api
-- [ ] Logowanie Google: `NEXT_PUBLIC_GOOGLE_CLIENT_ID` (build arg frontendu) + `GOOGLE_CLIENT_ID` w backendzie
-      (+ adres nip.io vm-api w Authorized JavaScript origins w Google Cloud Console)
-- [ ] `CEIDG_API_TOKEN` dla backendu (lookup firm)
+### 2. Dane, ktore przezywaja awarie
+- [ ] Osobne dyski (`google_compute_disk` + `attached_disk`) na dane Postgresa na vm-loader i vm-api;
+      startup script formatuje (tylko pusty dysk) i montuje, wolumeny Postgresa na tym dysku
+- [ ] Sekrety przezywaja odtworzenie VM-ki (task 3) - inaczej nowe haslo nie pasuje do starej bazy
+- [ ] Nocny `pg_dump` obu baz do bucketa backupow (lifecycle np. 30 dni, `objectCreator` dla SA VM-ek)
+- [ ] Przecwiczone odtworzenie z backupu na czystej VM-ce (zapisany runbook)
+- **Gotowe gdy:** `terraform apply -replace=google_compute_instance.vm["loader"]` nie traci danych
 
-## Po MVP
+### 3. Sekrety w Secret Manager
+- [ ] Sekrety (`POSTGRES_PASSWORD` x2, `JWT_SECRET`, `INGEST_API_TOKEN`, `CEIDG_API_TOKEN`) w Secret Manager; `secretAccessor` tylko dla SA, ktora go potrzebuje
+- [ ] Startup script / `deploy.sh` pobiera je do `secrets.env` (zamiast `openssl rand` na VM-ce)
+- **Gotowe gdy:** zadnego sekretu nie da sie stracic razem z VM-ka
 
-- [ ] Zawezenie firewalla krok po kroku: SSH tylko z IAP (35.235.240.0/20), 80/443 tylko do ingest/api,
-      loader bez publicznego IP (8080 tylko z tagu `api`, albo wcale, jesli api go nie wola)
+### 4. Siec i dostep (zawezanie firewalla krok po kroku)
+- [ ] SSH tylko z zakresu IAP (35.235.240.0/20)
+- [ ] 80/443 tylko do `ingest` i `api`
+- [ ] Loader bez publicznego IP; 8080 tylko z tagu `api` (backend wola loader-api po VPC:
+      `LOADER_API_URL=http://vm-loader:8080`, `GET /offers`)
+- [ ] WIF: `attribute_condition` zawezone do konkretnych repo i galezi `main`, nie calej organizacji
+- [ ] `sa-github`: OS Login admin tylko na instancjach (IAM na poziomie VM), nie na projekcie
+- **Gotowe gdy:** skan portow z internetu widzi tylko 80/443 na ingest i api
 
-- [ ] Dane Postgresa na osobnym dysku: `google_compute_disk` + `attached_disk` w `vm-loader`
-      (formatowanie i montowanie w startup scripcie, wolumen Postgresa na tym dysku), zeby odtworzenie
-      VM-ki (replace) nie kasowalo bazy. Razem z tym `secrets.env` musi przetrwac odtworzenie
-      (na tym dysku albo w Secret Managerze) - inaczej nowe haslo nie pasuje do starej bazy
-- [ ] Backupy Postgresa: nocny `pg_dump` do osobnego bucketa (lifecycle na stare kopie,
-      `objectCreator` dla `sa-loader`) + przecwiczone odtworzenie z backupu
-- [ ] `loader-commands`: topic + subskrypcja + Cloud Scheduler co 15 min (`{"cmd":"refresh_marts"}`),
-      `PUBSUB_COMMANDS_SUBSCRIPTION` w `config.env`
-- [ ] Secret Manager zamiast `secrets.env`
-- [ ] Podzial `main.tf` na pliki / moduly
-- [ ] CORS bucketa: zamienic `origin = ["*"]` na domene frontendu
-- [ ] `sa-github`: `compute.osAdminLogin` na poziomie projektu daje sudo na kazdej VM-ce -
-      rozwazyc zawezenie (np. IAM na poziomie instancji)
-- [ ] Ops Agent (logi i metryki VM-ek w Cloud Logging/Monitoring)
-- [ ] Budget alert
-- [ ] Ewentualnie `e2-medium` dla vm-loader (Postgres + parsowanie XLSX na 2 GB RAM)
+### 5. Niezawodnosc przetwarzania
+- [ ] Pub/Sub `landing-loader`: `retry_policy` (backoff) + `dead_letter_policy` + topic/subskrypcja DLQ
+      + role dla service agenta Pub/Sub
+- [ ] Migracje testowane na pustej bazie w CI `loader-api` (Postgres jako service w jobie) + zasada:
+      zastosowanej migracji sie nie edytuje, poprawka = nowy plik
+- [ ] `loader-commands` + Cloud Scheduler co 15 min (`refresh_marts`)
+
+### 6. Obserwowalnosc
+- [ ] Ops Agent na VM-kach (logi kontenerow i metryki w Cloud Logging/Monitoring)
+- [ ] Uptime checki: `https://<api>/api/health`, `https://<ingest>/health`
+- [ ] Alerty: VM/uptime down, dysk > 80%, wiadomosci w DLQ, bledy 5xx
+- [ ] Budget alert na projekcie
+
+## P1 - jakosc i bezpieczenstwo dostarczania
+
+### 7. CI jako bramka jakosci
+- [ ] W kazdym repo aplikacji job `test` (lint, testy, build) przed `deploy`, takze na PR
+- [ ] Branch protection na `main` (PR + zielone checki)
+- [ ] Terraform w CI: `fmt -check`, `validate`, `plan` jako komentarz w PR (apply nadal recznie albo po approve)
+- [ ] Skanowanie obrazow (Artifact Registry vulnerability scanning lub Trivy w CI)
+
+### 8. Deploy
+- [ ] `deploy.sh`: przy deployu jednego serwisu `--wait` tylko na ten serwis; serwisy bez tagu pomijane
+      (niezalezne deploye frontend/api, brak problemu pierwszego wdrozenia)
+- [ ] Cleanup policy w Artifact Registry (np. trzymac 20 ostatnich tagow na obraz)
+- [ ] Wlasna domena zamiast nip.io (nip.io jest wspolne dla wszystkich - limity Let's Encrypt
+      na domene moga zablokowac certyfikat) + rekordy DNS w Terraformie
+
+### 9. Konfiguracja aplikacji
+- [ ] Logowanie Google: `NEXT_PUBLIC_GOOGLE_CLIENT_ID` (build arg) + `GOOGLE_CLIENT_ID` w backendzie
+      + origin w Google Cloud Console
+- [ ] `CEIDG_API_TOKEN` w backendzie
+- [ ] CORS bucketa: `origin` = domena frontendu zamiast `*`
+- [ ] `loader-api`: `--reload` z `CMD` w Dockerfile przeniesione do lokalnego compose
+
+### 10. Utrzymanie VM-ek
+- [ ] Automatyczne aktualizacje bezpieczenstwa (`unattended-upgrades`)
+- [ ] Rozmiary maszyn wg pomiarow (vm-loader prawdopodobnie `e2-medium`)
+
+## P2 - porzadek i skala
+
+- [ ] Podzial `main.tf` na pliki (network, iam, compute, pubsub, storage, ci) i moduly
+- [ ] Drugie srodowisko (staging) z tego samego kodu (osobny projekt GCP + tfvars)
+- [ ] Dokumentacja: diagram architektury, runbooki (deploy, rollback, restore, rotacja sekretu)
+- [ ] Analiza alternatyw do pracy: Cloud Run + Cloud SQL vs VM + compose (koszt, utrzymanie, skalowanie)

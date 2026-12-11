@@ -45,6 +45,7 @@ VM_NAME=${vm_name}
 PROJECT_ID=${project_id}
 BUCKET_NAME=${bucket_name}
 SUBSCRIPTION=${subscription}
+COMMANDS_SUBSCRIPTION=${commands_subscription}
 REGISTRY=${registry_url}
 PUBLIC_HOST=${public_host}
 EOF

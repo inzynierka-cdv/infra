@@ -83,8 +83,20 @@ locals {
     "pubsub.googleapis.com",           # topic + subskrypcja
     "iap.googleapis.com",              # SSH przez IAP
     "artifactregistry.googleapis.com", # Artifact registry
-    "sts.googleapis.com"               # Workload Identity Federation (GitHub Actions -> GCP)
+    "sts.googleapis.com",              # Workload Identity Federation (GitHub Actions -> GCP)
+    "aiplatform.googleapis.com",       # Vertex AI (ekstrakcja faktow z naborow przez Gemini)
+    "cloudscheduler.googleapis.com",   # Cloud Scheduler (komendy loadera wg harmonogramu)
   ])
+
+  # Komendy loadera publikowane przez Cloud Scheduler na topic loader-commands (unix-cron, czas UTC).
+  # Cykl co 6 h, zgrany z pullami ingesta (deploy/ingest/crontab: :00, :20, :40 w godzinach 0/6/12/18):
+  #   - refresh_marts o :55 - nowe nabory trafiaja do gold, loader zapisuje control/call_page_targets.json
+  #   - extract_calls godzine pozniej - fakty z LLM trafiaja do gold przy kolejnym refresh_marts
+  # extract_calls nic nie kosztuje, dopoki loader ma EXTRACT_ENABLED=false (komenda konczy sie jako SKIPPED).
+  loader_commands = {
+    refresh_marts = "55 */6 * * *"
+    extract_calls = "15 1-23/6 * * *"
+  }
 
   # Organizacja GitHub, z ktorej pipeline'y moga wdrazac (Workload Identity Federation)
   github_owner = "inzynierka-cdv"
@@ -259,6 +271,51 @@ resource "google_pubsub_subscription" "loader" {
   ack_deadline_seconds = 60 # loader ma 60 s na potwierdzenie, inaczej wiadomosc wroci
 }
 
+# Komendy dla loadera ({"cmd": "refresh_marts"}, {"cmd": "extract_calls"}), publikuje je Cloud Scheduler
+resource "google_pubsub_topic" "loader_commands" {
+  name = "loader-commands"
+
+  depends_on = [google_project_service.apis]
+}
+
+resource "google_pubsub_subscription" "loader_commands" {
+  name  = "loader-commands"
+  topic = google_pubsub_topic.loader_commands.id
+
+  # extract_calls trwa minuty; biblioteka i tak przedluza lease, ale krotki deadline oznaczalby czeste przedluzanie
+  ack_deadline_seconds = 600
+
+  # Nieudana komenda (np. 429 z Vertex AI) wraca z backoffem, a nie natychmiast - kazda proba ekstrakcji kosztuje
+  retry_policy {
+    minimum_backoff = "60s"
+    maximum_backoff = "600s"
+  }
+
+  # Komenda starsza niz cykl harmonogramu jest bez sensu - kolejna i tak przyjdzie za 6 h
+  message_retention_duration = "21600s"
+
+  # Domyslnie subskrypcja bez odbiorcy wygasa po 31 dniach; ta ma zyc zawsze
+  expiration_policy {
+    ttl = ""
+  }
+}
+
+resource "google_cloud_scheduler_job" "loader_commands" {
+  for_each = local.loader_commands
+
+  name      = "loader-${replace(each.key, "_", "-")}"
+  region    = var.region
+  schedule  = each.value
+  time_zone = "Etc/UTC" # jak crontab ingesta
+
+  pubsub_target {
+    topic_name = google_pubsub_topic.loader_commands.id
+    data       = base64encode(jsonencode({ cmd = each.key }))
+  }
+
+  depends_on = [google_project_service.apis]
+}
+
 # ---------------------------------------------------------------------------
 # IAM (uprawnienia na poziomie zasobow, zawsze wariant _member)
 # ---------------------------------------------------------------------------
@@ -284,11 +341,58 @@ resource "google_storage_bucket_iam_member" "loader_creator" {
   member = google_service_account.vm["loader"].member
 }
 
+# Petla zwrotna loader -> ingest: loader po kazdym refresh_marts nadpisuje control/call_page_targets.json
+# (URL-e stron otwartych naborow), a ingest go czyta. objectCreator nie wystarcza do nadpisania (nadpisanie
+# obiektu wymaga tez storage.objects.delete), a ingest nie ma prawa odczytu. Oba uprawnienia tylko na prefiks
+# control/, zeby landing/ zostal niezmienny (warunki IAM wymagaja uniform_bucket_level_access).
+locals {
+  control_prefix = "projects/_/buckets/${google_storage_bucket.landing.name}/objects/control/"
+}
+
+# loader: zapis i nadpisywanie plikow w control/
+resource "google_storage_bucket_iam_member" "loader_control_writer" {
+  bucket = google_storage_bucket.landing.name
+  role   = "roles/storage.objectUser"
+  member = google_service_account.vm["loader"].member
+
+  condition {
+    title      = "tylko-control"
+    expression = "resource.name.startsWith(\"${local.control_prefix}\")"
+  }
+}
+
+# ingest: odczyt listy stron naborow z control/
+resource "google_storage_bucket_iam_member" "ingest_control_reader" {
+  bucket = google_storage_bucket.landing.name
+  role   = "roles/storage.objectViewer"
+  member = google_service_account.vm["ingest"].member
+
+  condition {
+    title      = "tylko-control"
+    expression = "resource.name.startsWith(\"${local.control_prefix}\")"
+  }
+}
+
 # loader: odbieranie wiadomosci z subskrypcji
 resource "google_pubsub_subscription_iam_member" "loader_subscriber" {
   subscription = google_pubsub_subscription.loader.name
   role         = "roles/pubsub.subscriber"
   member       = google_service_account.vm["loader"].member
+}
+
+# loader: odbieranie komend z Cloud Scheduler
+resource "google_pubsub_subscription_iam_member" "loader_commands_subscriber" {
+  subscription = google_pubsub_subscription.loader_commands.name
+  role         = "roles/pubsub.subscriber"
+  member       = google_service_account.vm["loader"].member
+}
+
+# loader: wywolania modeli Gemini na Vertex AI. Rola na projekcie, bo modele wydawcy (Gemini) nie sa
+# zasobem projektu, na ktorym daloby sie nadac IAM
+resource "google_project_iam_member" "ai_user" {
+  project = var.project_id
+  role    = "roles/aiplatform.user"
+  member  = google_service_account.vm["loader"].member
 }
 
 # api: signed URL dziedziczy uprawnienia podpisujacego, wiec api musi moc tworzyc obiekty
@@ -332,14 +436,15 @@ resource "google_compute_instance" "vm" {
 
     # startup script w metadanych aktualizuje sie w miejscu (metadata_startup_script wymusza odtworzenie VM)
     startup-script = templatefile("${path.module}/vm-startup.sh", {
-      vm_name         = each.key
-      registry_host   = "${google_artifact_registry_repository.apps.location}-docker.pkg.dev"
-      registry_url    = local.registry_url
-      public_host     = lookup(local.nip_io_hosts, each.key, "") # pusty dla VM-ek bez publicznego IP
-      deploy_repo_url = var.deploy_repo_url
-      project_id      = var.project_id
-      bucket_name     = google_storage_bucket.landing.name
-      subscription    = google_pubsub_subscription.loader.name
+      vm_name               = each.key
+      registry_host         = "${google_artifact_registry_repository.apps.location}-docker.pkg.dev"
+      registry_url          = local.registry_url
+      public_host           = lookup(local.nip_io_hosts, each.key, "") # pusty dla VM-ek bez publicznego IP
+      deploy_repo_url       = var.deploy_repo_url
+      project_id            = var.project_id
+      bucket_name           = google_storage_bucket.landing.name
+      subscription          = google_pubsub_subscription.loader.name
+      commands_subscription = google_pubsub_subscription.loader_commands.name
     })
   }
 
@@ -492,6 +597,10 @@ output "bucket_name" {
 
 output "pubsub_subscription" {
   value = google_pubsub_subscription.loader.name
+}
+
+output "commands_subscription" {
+  value = google_pubsub_subscription.loader_commands.name
 }
 
 output "service_accounts" {

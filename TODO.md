@@ -1,7 +1,8 @@
 # TODO - droga do "prod ready"
 
-Stan na 2026-12-08: dziala caly przeplyw (ingest -> bucket -> Pub/Sub -> loader -> Postgres; frontend + api
-za nginxem z HTTPS na vm-api; CI z GitHub Actions przez WIF). Uproszczenia MVP sa swiadome - ponizej lista,
+Stan na 2026-12-13: dziala caly przeplyw (ingest -> bucket -> Pub/Sub -> loader -> Postgres; frontend + api
+za nginxem z HTTPS na vm-api; CI z GitHub Actions przez WIF; Cloud Scheduler wysyla komendy loadera,
+loader wola Gemini na Vertex AI). Uproszczenia MVP sa swiadome - ponizej lista,
 co trzeba domknac. Priorytety: P0 = bez tego nie nazywamy tego produkcja, P1 = powinno byc, P2 = dobrze miec.
 
 ## 0. Domkniecie biezacej pracy
@@ -10,6 +11,11 @@ co trzeba domknac. Priorytety: P0 = bez tego nie nazywamy tego produkcja, P1 = p
       logi przed rollbackiem), `backend-api` (workflow), `frontend-app` (Suspense w `/calls/[id]/apply`)
 - [x] `loader-api`: poprawka migracji 006, usuniety stary 003 (na main)
 - [ ] Na drugiej maszynie nie uruchamiac Terraforma, dopoki nie ma wspolnego state (task 1)
+- [ ] **Zmergowac `feature/scheduler-commands` do `main`** - jest juz zaaplikowana (Scheduler,
+      `loader-commands`, Vertex AI, IAM na `control/`), a `apply` z `main` by ja zniszczyl
+- [ ] Usunac galaz `feature/deploy-config-fix` (stary TODO, zastapiony tym plikiem)
+- [x] Frontend: usuniety mock naborow z `src/api/index.ts` (od `db47e91` produkcja nie pokazywala naborow
+      z backendu); dane testowe przeniesione do `e2e/fixtures/calls.json`
 
 ## P0 - fundamenty
 
@@ -46,7 +52,9 @@ co trzeba domknac. Priorytety: P0 = bez tego nie nazywamy tego produkcja, P1 = p
       + role dla service agenta Pub/Sub
 - [ ] Migracje testowane na pustej bazie w CI `loader-api` (Postgres jako service w jobie) + zasada:
       zastosowanej migracji sie nie edytuje, poprawka = nowy plik
-- [ ] `loader-commands` + Cloud Scheduler co 15 min (`refresh_marts`)
+- [x] `loader-commands` + Cloud Scheduler (`refresh_marts` i `extract_calls` co 6 h, zgrane z pullami
+      ingesta)
+- [ ] Vertex AI: limit kosztow ekstrakcji (budget alert z task 6; `EXTRACT_BATCH_LIMIT` w loaderze)
 
 ### 6. Obserwowalnosc
 - [ ] Ops Agent na VM-kach (logi kontenerow i metryki w Cloud Logging/Monitoring)

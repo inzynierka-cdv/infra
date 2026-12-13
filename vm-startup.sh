@@ -48,6 +48,7 @@ SUBSCRIPTION=${subscription}
 COMMANDS_SUBSCRIPTION=${commands_subscription}
 REGISTRY=${registry_url}
 PUBLIC_HOST=${public_host}
+GOOGLE_CLIENT_ID=${google_client_id}
 EOF
 
 # --- 3a. Sekrety (kazdy generowany raz) ---------------------------------------

@@ -41,6 +41,12 @@ variable "zone" {
   default     = "europe-central2-a"
 }
 
+variable "google_client_id" {
+  description = "Client ID OAuth (Google Cloud Console) dla logowania Google w backendzie; jawny, nie sekret. Pusty = logowanie Google wylaczone"
+  type        = string
+  default     = ""
+}
+
 provider "google" {
   project = var.project_id
   region  = var.region
@@ -445,6 +451,7 @@ resource "google_compute_instance" "vm" {
       bucket_name           = google_storage_bucket.landing.name
       subscription          = google_pubsub_subscription.loader.name
       commands_subscription = google_pubsub_subscription.loader_commands.name
+      google_client_id      = var.google_client_id
     })
   }
 

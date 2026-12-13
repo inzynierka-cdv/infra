@@ -20,7 +20,7 @@ terraform plan                          # values come from the untracked terrafo
 terraform apply
 ```
 
-Required variables: `project_id`, `repository_id`. Optional: `deploy_repo_url` (empty = VMs skip cloning the deploy repo and starting containers), `region` / `zone` (default `europe-central2[-a]`). State is local (no remote backend yet, `TODO.md` P0 task 1); `*.tfvars` and `*.tfstate` are gitignored. **Only one machine may run Terraform** until the state moves to GCS; the state was copied by hand to the current machine.
+Required variables: `project_id`, `repository_id`. Optional: `deploy_repo_url` (empty = VMs skip cloning the deploy repo and starting containers), `google_client_id` (OAuth client ID written to `config.env` as `GOOGLE_CLIENT_ID` for `backend-api`; public, not a secret; empty = Google login off), `region` / `zone` (default `europe-central2[-a]`). State is local (no remote backend yet, `TODO.md` P0 task 1); `*.tfvars` and `*.tfstate` are gitignored. **Only one machine may run Terraform** until the state moves to GCS; the state was copied by hand to the current machine.
 
 After `apply` changes `vm-startup.sh` (e.g. a new `config.env` key), running VMs pick it up only on reboot or with `sudo google_metadata_script_runner startup` on the VM.
 

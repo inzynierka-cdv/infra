@@ -65,6 +65,24 @@ for key in POSTGRES_PASSWORD INGEST_API_TOKEN JWT_SECRET; do
 done
 umask 022
 
+# --- 3b. Sekrety wspolne z Secret Managera (wlasciciel: Terraform) ------------
+# Haslo roli tylko do odczytu musi byc takie samo na vm-api (pgAdmin) i vm-loader (Postgres), wiec pochodzi
+# z Secret Managera, a nie z openssl. Nadpisujemy je przy kazdym starcie. Nazwa sekretu to klucz w secrets.env
+# malymi literami z myslnikami: pg-reader-password -> PG_READER_PASSWORD. Lista sekretow tej VM-ki jest z Terraforma.
+umask 077
+for secret in ${shared_secrets}; do
+  key="$(echo "$secret" | tr 'a-z-' 'A-Z_')"
+  if value="$(gcloud secrets versions access latest --secret="$secret" 2>/dev/null)" && [ -n "$value" ]; then
+    sed -i "/^$key=/d" "$CONFIG_DIR/secrets.env"
+    echo "$key=$value" >> "$CONFIG_DIR/secrets.env"
+    log "Pobralem $key z Secret Managera"
+  else
+    # np. API Secret Managera jeszcze nie wlaczone albo brak roli: reszta startu idzie dalej
+    log "Nie udalo sie pobrac sekretu $secret - $key bez zmian"
+  fi
+done
+umask 022
+
 # --- 4. Tagi obrazow (wlasciciel: CI przez deploy.sh) -------------------------
 # Tylko tworzymy pusty plik, jesli go nie ma - NIGDY nie nadpisujemy tagow z CI.
 touch "$CONFIG_DIR/tags.env"

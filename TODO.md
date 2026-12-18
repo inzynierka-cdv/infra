@@ -36,6 +36,7 @@ co trzeba domknac. Priorytety: P0 = bez tego nie nazywamy tego produkcja, P1 = p
 ### 3. Sekrety w Secret Manager
 - [ ] Sekrety (`POSTGRES_PASSWORD` x2, `JWT_SECRET`, `INGEST_API_TOKEN`, `CEIDG_API_TOKEN`) w Secret Manager; `secretAccessor` tylko dla SA, ktora go potrzebuje
 - [ ] Startup script / `deploy.sh` pobiera je do `secrets.env` (zamiast `openssl rand` na VM-ce)
+- Zrobione dla hasel wspolnych (`pgadmin-password`, `pg-reader-password`, `local.shared_secrets`); reszta dalej losowana na VM-ce
 - **Gotowe gdy:** zadnego sekretu nie da sie stracic razem z VM-ka
 
 ### 4. Siec i dostep (zawezanie firewalla krok po kroku)
@@ -57,7 +58,8 @@ co trzeba domknac. Priorytety: P0 = bez tego nie nazywamy tego produkcja, P1 = p
 - [ ] Vertex AI: limit kosztow ekstrakcji (budget alert z task 6; `EXTRACT_BATCH_LIMIT` w loaderze)
 
 ### 6. Obserwowalnosc
-- [ ] Ops Agent na VM-kach (logi kontenerow i metryki w Cloud Logging/Monitoring)
+- [x] Logi kontenerow w Cloud Logging (sterownik gcplogs w compose, `logging.logWriter` dla `sa-*`)
+- [ ] Ops Agent na VM-kach (metryki i logi systemowe w Cloud Monitoring)
 - [ ] Uptime checki: `https://<api>/api/health`, `https://<ingest>/health`
 - [ ] Alerty: VM/uptime down, dysk > 80%, wiadomosci w DLQ, bledy 5xx
 - [ ] Budget alert na projekcie

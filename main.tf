@@ -101,13 +101,14 @@ locals {
   ])
 
   # Komendy loadera publikowane przez Cloud Scheduler na topic loader-commands (unix-cron, czas UTC).
-  # Cykl co 6 h, zgrany z pullami ingesta (deploy/ingest/crontab: :00, :20, :40 w godzinach 0/6/12/18):
-  #   - refresh_marts o :55 - nowe nabory trafiaja do gold, loader zapisuje control/call_page_targets.json
-  #   - extract_calls godzine pozniej - fakty z LLM trafiaja do gold przy kolejnym refresh_marts
-  # extract_calls nic nie kosztuje, dopoki loader ma EXTRACT_ENABLED=false (komenda konczy sie jako SKIPPED).
+  # Cykl co 6 h, zgrany z deploy/ingest/crontab. Po listach i obu przebiegach stron
+  # loader aktualizuje listy adresow. Ostatnie odswiezenie publikuje wyniki ekstrakcji.
   loader_commands = {
-    refresh_marts = "55 */6 * * *"
-    extract_calls = "15 1-23/6 * * *"
+    refresh_marts     = { cmd = "refresh_marts", schedule = "55 */6 * * *" }
+    refresh_pages     = { cmd = "refresh_marts", schedule = "55 1,2,7,8,13,14,19,20 * * *" }
+    refresh_documents = { cmd = "refresh_marts", schedule = "15 4,10,16,22 * * *" }
+    extract_calls     = { cmd = "extract_calls", schedule = "35 4,10,16,22 * * *" }
+    refresh_facts     = { cmd = "refresh_marts", schedule = "45 5,11,17,23 * * *" }
   }
 
   # Organizacja GitHub, z ktorej pipeline'y moga wdrazac (Workload Identity Federation)
@@ -332,12 +333,12 @@ resource "google_cloud_scheduler_job" "loader_commands" {
 
   name      = "loader-${replace(each.key, "_", "-")}"
   region    = var.region
-  schedule  = each.value
+  schedule  = each.value.schedule
   time_zone = "Etc/UTC" # jak crontab ingesta
 
   pubsub_target {
     topic_name = google_pubsub_topic.loader_commands.id
-    data       = base64encode(jsonencode({ cmd = each.key }))
+    data       = base64encode(jsonencode({ cmd = each.value.cmd }))
   }
 
   depends_on = [google_project_service.apis]

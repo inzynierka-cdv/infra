@@ -46,6 +46,7 @@ PROJECT_ID=${project_id}
 BUCKET_NAME=${bucket_name}
 SUBSCRIPTION=${subscription}
 COMMANDS_SUBSCRIPTION=${commands_subscription}
+INGEST_COMMANDS_SUBSCRIPTION=${ingest_commands_subscription}
 REGISTRY=${registry_url}
 PUBLIC_HOST=${public_host}
 GOOGLE_CLIENT_ID=${google_client_id}

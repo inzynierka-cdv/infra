@@ -55,6 +55,7 @@ co trzeba domknac. Priorytety: P0 = bez tego nie nazywamy tego produkcja, P1 = p
       zastosowanej migracji sie nie edytuje, poprawka = nowy plik
 - [x] `loader-commands` + Cloud Scheduler (`refresh_marts` i `extract_calls` co 6 h, zgrane z pullami
       ingesta)
+- [ ] Przelaczyc vm-ingest z crona na `ingest-commands` zgodnie z SCHEDULER.md i zweryfikowac caly cykl w /runs
 - [ ] Vertex AI: limit kosztow ekstrakcji (budget alert z task 6; `EXTRACT_BATCH_LIMIT` w loaderze)
 
 ### 6. Obserwowalnosc

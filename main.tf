@@ -6,6 +6,10 @@ terraform {
       source  = "hashicorp/google"
       version = "~> 8.0"
     }
+    random = {
+      source  = "hashicorp/random"
+      version = "~> 3.6"
+    }
   }
 }
 
@@ -92,6 +96,8 @@ locals {
     "sts.googleapis.com",              # Workload Identity Federation (GitHub Actions -> GCP)
     "aiplatform.googleapis.com",       # Vertex AI (ekstrakcja faktow z naborow przez Gemini)
     "cloudscheduler.googleapis.com",   # Cloud Scheduler (komendy loadera wg harmonogramu)
+    "logging.googleapis.com",          # Cloud Logging (logi kontenerow przez sterownik gcplogs)
+    "secretmanager.googleapis.com",    # Secret Manager (haslo pgAdmina i roli tylko do odczytu)
   ])
 
   # Komendy loadera publikowane przez Cloud Scheduler na topic loader-commands (unix-cron, czas UTC).
@@ -190,6 +196,21 @@ resource "google_compute_firewall" "allow_mvp" {
   allow {
     protocol = "tcp"
     ports    = ["22", "80", "443", "8080"]
+  }
+}
+
+# Postgres loadera dla pgAdmina z vm-api. source_tags dziala tylko dla ruchu z wewnetrznych adresow VPC,
+# wiec port 5432 nadal nie jest dostepny z internetu (allow-mvp go nie otwiera).
+resource "google_compute_firewall" "allow_pg_api_to_loader" {
+  name        = "allow-pg-api-to-loader"
+  network     = google_compute_network.vpc.id
+  direction   = "INGRESS"
+  source_tags = ["api"]
+  target_tags = ["loader"]
+
+  allow {
+    protocol = "tcp"
+    ports    = ["5432"]
   }
 }
 
@@ -424,6 +445,72 @@ resource "google_pubsub_topic_iam_member" "gcs_publisher" {
 }
 
 # ---------------------------------------------------------------------------
+# Secret Manager: hasla wspolne dla kilku VM-ek (pgAdmin, rola tylko do odczytu w Postgresach)
+# Hasla losuje Terraform (zapisane w state), VM-ki pobieraja je w startup scripcie.
+# Zespol odczyta je przez: gcloud secrets versions access latest --secret=<nazwa>
+# ---------------------------------------------------------------------------
+
+locals {
+  # nazwa sekretu => VM-ki, ktore go czytaja
+  shared_secrets = {
+    "pgadmin-password"   = ["api"]
+    "pg-reader-password" = ["api", "loader"]
+  }
+
+  secret_readers = merge([
+    for name, vms in local.shared_secrets : {
+      for vm in vms : "${name}/${vm}" => { secret = name, vm = vm }
+    }
+  ]...)
+}
+
+resource "random_password" "shared" {
+  for_each = local.shared_secrets
+
+  length  = 32
+  special = false # bez znakow specjalnych: haslo trafia do plikow env i URL-i bez cytowania
+}
+
+resource "google_secret_manager_secret" "shared" {
+  for_each = local.shared_secrets
+
+  secret_id = each.key
+
+  replication {
+    auto {}
+  }
+
+  depends_on = [google_project_service.apis]
+}
+
+resource "google_secret_manager_secret_version" "shared" {
+  for_each = local.shared_secrets
+
+  secret      = google_secret_manager_secret.shared[each.key].id
+  secret_data = random_password.shared[each.key].result
+}
+
+resource "google_secret_manager_secret_iam_member" "readers" {
+  for_each = local.secret_readers
+
+  secret_id = google_secret_manager_secret.shared[each.value.secret].id
+  role      = "roles/secretmanager.secretAccessor"
+  member    = google_service_account.vm[each.value.vm].member
+}
+
+# Logi kontenerow: sterownik gcplogs pisze do Cloud Logging jako konto serwisowe VM-ki.
+# Rola na projekcie, bo logging.logWriter nie ma wariantu na poziomie zasobu.
+resource "google_project_iam_member" "log_writer" {
+  for_each = google_service_account.vm
+
+  project = var.project_id
+  role    = "roles/logging.logWriter"
+  member  = each.value.member
+
+  depends_on = [google_project_service.apis]
+}
+
+# ---------------------------------------------------------------------------
 # VM-ki
 # ---------------------------------------------------------------------------
 
@@ -453,8 +540,18 @@ resource "google_compute_instance" "vm" {
       subscription          = google_pubsub_subscription.loader.name
       commands_subscription = google_pubsub_subscription.loader_commands.name
       google_client_id      = var.google_client_id
+      # sekrety z Secret Managera czytane przez ta VM-ke (nazwy oddzielone spacja)
+      shared_secrets = join(" ", [for name, vms in local.shared_secrets : name if contains(vms, each.key)])
     })
   }
+
+  # VM-ka musi miec role (logWriter, secretAccessor) i sekrety, zanim wystartuje: sterownik gcplogs
+  # i pobranie hasel dzialaja juz przy pierwszym starcie kontenerow
+  depends_on = [
+    google_project_iam_member.log_writer,
+    google_secret_manager_secret_iam_member.readers,
+    google_secret_manager_secret_version.shared,
+  ]
 
   service_account {
     email  = google_service_account.vm[each.key].email

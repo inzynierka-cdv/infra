@@ -45,6 +45,12 @@ variable "zone" {
   default     = "europe-central2-a"
 }
 
+variable "ingest_schedule_enabled" {
+  description = "Tworz zadania Cloud Scheduler dla ingesta. Przy pierwszym wdrozeniu ustaw false do usuniecia crona."
+  type        = bool
+  default     = true
+}
+
 variable "google_client_id" {
   description = "Client ID OAuth (Google Cloud Console) dla logowania Google w backendzie; jawny, nie sekret. Pusty = logowanie Google wylaczone"
   type        = string
@@ -95,13 +101,22 @@ locals {
     "artifactregistry.googleapis.com", # Artifact registry
     "sts.googleapis.com",              # Workload Identity Federation (GitHub Actions -> GCP)
     "aiplatform.googleapis.com",       # Vertex AI (ekstrakcja faktow z naborow przez Gemini)
-    "cloudscheduler.googleapis.com",   # Cloud Scheduler (komendy loadera wg harmonogramu)
+    "cloudscheduler.googleapis.com",   # Cloud Scheduler (komendy ingesta i loadera)
     "logging.googleapis.com",          # Cloud Logging (logi kontenerow przez sterownik gcplogs)
     "secretmanager.googleapis.com",    # Secret Manager (haslo pgAdmina i roli tylko do odczytu)
   ])
 
-  # Komendy loadera publikowane przez Cloud Scheduler na topic loader-commands (unix-cron, czas UTC).
-  # Cykl co 6 h, zgrany z deploy/ingest/crontab. Po listach i obu przebiegach stron
+  # Wspolny cykl co 6 h (UTC). Dwa przebiegi stron rozdziela odswiezenie listy adresow.
+  ingest_commands = {
+    xlsx          = { source = "xlsx", schedule = "0 */6 * * *" }
+    portal        = { source = "portal", schedule = "20 */6 * * *" }
+    feng          = { source = "feng", schedule = "40 */6 * * *" }
+    call_page     = { source = "call_page", schedule = "10 1,7,13,19 * * *" }
+    call_page_2   = { source = "call_page", schedule = "10 2,8,14,20 * * *" }
+    call_document = { source = "call_document", schedule = "10 3,9,15,21 * * *" }
+  }
+
+  # Po listach i obu przebiegach stron
   # loader aktualizuje listy adresow. Ostatnie odswiezenie publikuje wyniki ekstrakcji.
   loader_commands = {
     refresh_marts     = { cmd = "refresh_marts", schedule = "55 */6 * * *" }
@@ -299,6 +314,47 @@ resource "google_pubsub_subscription" "loader" {
   ack_deadline_seconds = 60 # loader ma 60 s na potwierdzenie, inaczej wiadomosc wroci
 }
 
+# Osobna kolejka, zeby ingest i loader nie odbieraly sobie nawzajem komend.
+resource "google_pubsub_topic" "ingest_commands" {
+  name = "ingest-commands"
+
+  depends_on = [google_project_service.apis]
+}
+
+resource "google_pubsub_subscription" "ingest_commands" {
+  name  = "ingest-commands"
+  topic = google_pubsub_topic.ingest_commands.id
+
+  ack_deadline_seconds       = 600
+  message_retention_duration = "21600s" # jeden cykl
+
+  retry_policy {
+    minimum_backoff = "60s"
+    maximum_backoff = "600s"
+  }
+
+  expiration_policy {
+    ttl = ""
+  }
+}
+
+resource "google_cloud_scheduler_job" "ingest_commands" {
+  for_each = var.ingest_schedule_enabled ? local.ingest_commands : {}
+
+  name      = "ingest-${replace(each.key, "_", "-")}"
+  region    = var.region
+  schedule  = each.value.schedule
+  time_zone = "Etc/UTC"
+
+  pubsub_target {
+    topic_name = google_pubsub_topic.ingest_commands.id
+    data       = base64encode(jsonencode({ cmd = "pull", source = each.value.source }))
+  }
+
+  # Przed pierwsza publikacja subskrypcja i dostep musza juz istniec.
+  depends_on = [google_project_service.apis, google_pubsub_subscription_iam_member.ingest_commands_subscriber]
+}
+
 # Komendy dla loadera ({"cmd": "refresh_marts"}, {"cmd": "extract_calls"}), publikuje je Cloud Scheduler
 resource "google_pubsub_topic" "loader_commands" {
   name = "loader-commands"
@@ -334,7 +390,7 @@ resource "google_cloud_scheduler_job" "loader_commands" {
   name      = "loader-${replace(each.key, "_", "-")}"
   region    = var.region
   schedule  = each.value.schedule
-  time_zone = "Etc/UTC" # jak crontab ingesta
+  time_zone = "Etc/UTC"
 
   pubsub_target {
     topic_name = google_pubsub_topic.loader_commands.id
@@ -406,6 +462,12 @@ resource "google_pubsub_subscription_iam_member" "loader_subscriber" {
   subscription = google_pubsub_subscription.loader.name
   role         = "roles/pubsub.subscriber"
   member       = google_service_account.vm["loader"].member
+}
+
+resource "google_pubsub_subscription_iam_member" "ingest_commands_subscriber" {
+  subscription = google_pubsub_subscription.ingest_commands.name
+  role         = "roles/pubsub.subscriber"
+  member       = google_service_account.vm["ingest"].member
 }
 
 # loader: odbieranie komend z Cloud Scheduler
@@ -540,6 +602,8 @@ resource "google_compute_instance" "vm" {
       subscription          = google_pubsub_subscription.loader.name
       commands_subscription = google_pubsub_subscription.loader_commands.name
       google_client_id      = var.google_client_id
+
+      ingest_commands_subscription = each.key == "ingest" ? google_pubsub_subscription.ingest_commands.name : ""
       # sekrety z Secret Managera czytane przez ta VM-ke (nazwy oddzielone spacja)
       shared_secrets = join(" ", [for name, vms in local.shared_secrets : name if contains(vms, each.key)])
     })
@@ -549,6 +613,7 @@ resource "google_compute_instance" "vm" {
   # i pobranie hasel dzialaja juz przy pierwszym starcie kontenerow
   depends_on = [
     google_project_iam_member.log_writer,
+    google_pubsub_subscription_iam_member.ingest_commands_subscriber,
     google_secret_manager_secret_iam_member.readers,
     google_secret_manager_secret_version.shared,
   ]
@@ -706,6 +771,10 @@ output "pubsub_subscription" {
 
 output "commands_subscription" {
   value = google_pubsub_subscription.loader_commands.name
+}
+
+output "ingest_commands_subscription" {
+  value = google_pubsub_subscription.ingest_commands.name
 }
 
 output "service_accounts" {

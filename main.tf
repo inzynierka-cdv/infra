@@ -11,6 +11,11 @@ terraform {
       version = "~> 3.6"
     }
   }
+  
+  backend "gcs" {
+    bucket = "inzynierka-cdv-tfstate"
+    prefix = "inzynierka-cdv/prod"
+  }
 }
 
 # ---------------------------------------------------------------------------
@@ -802,3 +807,4 @@ output "wif_provider" {
 output "ci_service_account" {
   value = google_service_account.ci.email
 }
+
